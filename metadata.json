@@ -1,0 +1,6 @@
+{
+  "name": "IPA2APK Studio",
+  "description": "Authorized iOS-to-Android porting, Mach-O analysis, resource migration, Android Gradle generation, and OBB packaging platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

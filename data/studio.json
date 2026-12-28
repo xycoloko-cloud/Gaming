@@ -1,0 +1,93 @@
+{
+  "settings": {
+    "customAndroidSdkPath": "",
+    "customJavaHomePath": "",
+    "customNdkPath": "",
+    "defaultMinSdk": 24,
+    "defaultTargetSdk": 35,
+    "defaultCompileSdk": 35,
+    "enableBuildCache": true,
+    "maxUploadSizeMb": 512,
+    "rejectFairPlayEncrypted": true
+  },
+  "presets": [
+    {
+      "id": "preset-standard-app",
+      "name": "Standard Android App",
+      "description": "Kotlin + AndroidX app targeting Android 15 (API 35) with ARM64-v8a support.",
+      "config": {
+        "language": "kotlin",
+        "minSdk": 24,
+        "targetSdk": 35,
+        "compileSdk": 35,
+        "abis": [
+          "arm64-v8a"
+        ],
+        "enableNdk": false,
+        "enableObb": false,
+        "enableProguard": true,
+        "signingMode": "debug",
+        "presetName": "Standard Android App"
+      }
+    },
+    {
+      "id": "preset-game-obb",
+      "name": "Game with OBB Expansion",
+      "description": "ARM64-v8a + armeabi-v7a with NDK/CMake scaffold and uncompressed OBB data archive.",
+      "config": {
+        "language": "kotlin",
+        "minSdk": 24,
+        "targetSdk": 35,
+        "compileSdk": 35,
+        "abis": [
+          "arm64-v8a",
+          "armeabi-v7a"
+        ],
+        "enableNdk": true,
+        "enableObb": true,
+        "obbCompression": "store",
+        "obbIncludeCategories": [
+          "image",
+          "audio",
+          "video",
+          "shader",
+          "database",
+          "other"
+        ],
+        "obbMinFileSizeKb": 0,
+        "enableProguard": false,
+        "signingMode": "debug",
+        "presetName": "Game with OBB Expansion"
+      }
+    },
+    {
+      "id": "preset-ndk-native",
+      "name": "Native C++ / NDK Rebuild",
+      "description": "Configured for CMake native library rebuilding with Kotlin host wrapper.",
+      "config": {
+        "language": "kotlin",
+        "minSdk": 26,
+        "targetSdk": 35,
+        "compileSdk": 35,
+        "abis": [
+          "arm64-v8a"
+        ],
+        "enableNdk": true,
+        "enableObb": true,
+        "obbCompression": "deflate",
+        "obbIncludeCategories": [
+          "image",
+          "audio",
+          "video",
+          "shader",
+          "database"
+        ],
+        "obbMinFileSizeKb": 64,
+        "enableProguard": true,
+        "signingMode": "release_custom",
+        "presetName": "Native C++ / NDK Rebuild"
+      }
+    }
+  ],
+  "projects": []
+}
