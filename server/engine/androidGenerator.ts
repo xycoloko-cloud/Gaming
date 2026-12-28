@@ -367,7 +367,11 @@ ${permissionsXml}
       if (!fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) continue;
       // Avoid duplicating huge OBB payloads inside APK assets
       if (cfg.enableObb && cfg.obbIncludeCategories.includes(item.category)) continue;
-      const destPath = resolveSafePath(assetsDir, item.relativePath);
+      // Preserve converted extension (e.g. Info.plist -> Info.json) instead of keeping stale extension
+      const assetRelPath = item.outputPath.startsWith('converted/')
+        ? item.outputPath.slice('converted/'.length)
+        : item.relativePath;
+      const destPath = resolveSafePath(assetsDir, assetRelPath);
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
       fs.copyFileSync(srcPath, destPath);
       copiedAssetFiles += 1;
@@ -477,11 +481,15 @@ class MainActivity : AppCompatActivity() {
         ${
           cfg.enableObb
             ? `obbLoader = ObbAssetLoader(this)
-        if (obbLoader.isAvailable()) {
-            val count = obbLoader.listEntries().size
-            lines.add("OBB ready: ${obbFileName} ($count entries)")
-        } else {
-            lines.add("OBB missing: copy ${obbFileName} to " + obbLoader.getObbFile().absolutePath)
+        try {
+            if (obbLoader.isAvailable()) {
+                val count = obbLoader.listEntries().size
+                lines.add("OBB ready: ${obbFileName} ($count entries)")
+            } else {
+                lines.add("OBB missing: copy ${obbFileName} to " + obbLoader.getObbFile().absolutePath)
+            }
+        } catch (e: Exception) {
+            lines.add("OBB read error: " + (e.message ?: "unknown error"))
         }`
             : 'lines.add("OBB expansion disabled for this build.")'
         }
@@ -652,6 +660,7 @@ jobs:
 
       - name: Install Android SDK packages
         run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platforms;android-${cfg.compileSdk}" "build-tools;35.0.0"${cfg.enableNdk ? ' "cmake;3.22.1" "ndk;27.0.12077973"' : ''}
 
       - name: Set up Gradle 8.9

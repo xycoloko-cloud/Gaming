@@ -20,6 +20,7 @@ import { locateBinary } from './toolchain.ts';
 
 function escapeAndroidXml(text: string): string {
   return text
+    .replace(/\\/g, '\\\\')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -58,7 +59,7 @@ function buildAndroidStringsXml(entries: Record<string, string>): string {
     let key = sanitizeXmlResourceKey(rawKey, idx);
     if (used.has(key)) key = `${key}_${idx}`;
     used.add(key);
-    lines.push(`    <string name="${key}">${escapeAndroidXml(value)}</string>`);
+    lines.push(`    <string name="${key}" formatted="false">${escapeAndroidXml(value)}</string>`);
   }
   lines.push('</resources>');
   return lines.join('\n') + '\n';
