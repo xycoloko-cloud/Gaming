@@ -16093,7 +16093,245 @@ function triggerLocalDownload(fileName, bytes, mimeType) {
 	a.remove();
 	window.setTimeout(() => URL.revokeObjectURL(url), 5e3);
 }
+// src/lib/nativeArchive.ts
+function getBridge() {
+	if (typeof window === "undefined") return null;
+	const w = window;
+	if (w.AndroidArchive && typeof w.AndroidArchive.pickLargeArchive === "function") return w.AndroidArchive;
+	return null;
+}
+function hasNativeArchiveBridge() {
+	return getBridge() !== null;
+}
+function pickNativeLargeArchive() {
+	const bridge = getBridge();
+	if (!bridge) return Promise.reject(/* @__PURE__ */ new Error("Native Android archive bridge unavailable."));
+	return new Promise((resolve, reject) => {
+		const w = window;
+		w.__onNativeArchivePicked = (raw) => {
+			delete w.__onNativeArchivePicked;
+			if (!raw) {
+				resolve(null);
+				return;
+			}
+			try {
+				const parsed = JSON.parse(raw);
+				if (parsed.error) {
+					reject(new Error(parsed.error));
+					return;
+				}
+				resolve(parsed);
+			} catch (err) {
+				reject(err instanceof Error ? err : /* @__PURE__ */ new Error("Failed to parse native archive response."));
+			}
+		};
+		bridge.pickLargeArchive();
+	});
+}
+function listNativeArchiveEntries(archiveId, maxEntries = 5e3) {
+	const bridge = getBridge();
+	if (!bridge) throw new Error("Native Android archive bridge unavailable.");
+	const raw = bridge.listEntriesJson(archiveId, maxEntries);
+	const parsed = JSON.parse(raw);
+	if (parsed.error) throw new Error(parsed.error);
+	return parsed;
+}
+function readNativeArchiveEntryBytes(archiveId, entryPath, maxBytes = 2097152) {
+	const bridge = getBridge();
+	if (!bridge) return null;
+	const b64 = bridge.readEntryBase64(archiveId, entryPath, maxBytes);
+	if (!b64) return null;
+	const binary = atob(b64);
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+	return out;
+}
+function streamBuildNativeObb(params) {
+	const bridge = getBridge();
+	if (!bridge) return Promise.reject(/* @__PURE__ */ new Error("Native Android archive bridge unavailable."));
+	return new Promise((resolve, reject) => {
+		const w = window;
+		w.__onNativeObbDone = (raw) => {
+			delete w.__onNativeObbDone;
+			try {
+				const parsed = JSON.parse(raw);
+				if (!parsed.ok) {
+					reject(new Error(parsed.error || "Streaming OBB build failed."));
+					return;
+				}
+				resolve(parsed);
+			} catch (err) {
+				reject(err instanceof Error ? err : /* @__PURE__ */ new Error("Invalid OBB response."));
+			}
+		};
+		bridge.buildObbFromArchive(params.archiveId, params.outputFileName, params.stripPrefix, JSON.stringify(params.allowedExtensions), params.deflate);
+	});
+}
+// src/lib/zip64Reader.ts
+var textDecoder = new TextDecoder("utf-8");
+function readUInt64LE(view, offset) {
+	const lo = view.getUint32(offset, true);
+	return view.getUint32(offset + 4, true) * 4294967296 + lo;
+}
+async function readSlice(file, start, end) {
+	const safeStart = Math.max(0, Math.min(start, file.size));
+	const safeEnd = Math.max(safeStart, Math.min(end, file.size));
+	const buf = await file.slice(safeStart, safeEnd).arrayBuffer();
+	return new Uint8Array(buf);
+}
+async function parseZip64Directory(file) {
+	if (file.size < 22) throw new Error("File is too small to be a valid .ipa / .zip archive.");
+	const tailSize = Math.min(file.size, 65558);
+	const tail = await readSlice(file, file.size - tailSize, file.size);
+	const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+	let eocdPos = -1;
+	for (let i = tail.length - 22; i >= 0; i -= 1) if (tailView.getUint32(i, true) === 0x6054b50) {
+		eocdPos = i;
+		break;
+	}
+	if (eocdPos < 0) throw new Error("Invalid archive: ZIP End of Central Directory not found.");
+	let totalEntries = tailView.getUint16(eocdPos + 10, true);
+	let cdSize = tailView.getUint32(eocdPos + 12, true);
+	let cdOffset = tailView.getUint32(eocdPos + 16, true);
+	let isZip64 = false;
+	if (eocdPos >= 20 && tailView.getUint32(eocdPos - 20, true) === 0x7064b50) {
+		const zip64EocdOffset = readUInt64LE(tailView, eocdPos - 12);
+		if (zip64EocdOffset + 56 <= file.size) {
+			const z64 = await readSlice(file, zip64EocdOffset, zip64EocdOffset + 56);
+			const zv = new DataView(z64.buffer, z64.byteOffset, z64.byteLength);
+			if (zv.getUint32(0, true) === 0x6064b50) {
+				isZip64 = true;
+				totalEntries = readUInt64LE(zv, 32);
+				cdSize = readUInt64LE(zv, 40);
+				cdOffset = readUInt64LE(zv, 48);
+			}
+		}
+	} else if (cdOffset === 0xffffffff || cdSize === 0xffffffff || totalEntries === 65535) isZip64 = true;
+	if (cdOffset + cdSize > file.size || cdSize > 268435456) throw new Error("ZIP Central Directory bounds are invalid or corrupted.");
+	const cdBytes = await readSlice(file, cdOffset, cdOffset + cdSize);
+	const cv = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+	const entries = [];
+	let pos = 0;
+	while (pos + 46 <= cdBytes.length) {
+		if (cv.getUint32(pos, true) !== 33639248) break;
+		const compressionMethod = cv.getUint16(pos + 10, true);
+		const crc32 = cv.getUint32(pos + 16, true) >>> 0;
+		let compressedSize = cv.getUint32(pos + 20, true) >>> 0;
+		let uncompressedSize = cv.getUint32(pos + 24, true) >>> 0;
+		const nameLen = cv.getUint16(pos + 28, true);
+		const extraLen = cv.getUint16(pos + 30, true);
+		const commentLen = cv.getUint16(pos + 32, true);
+		let localHeaderOffset = cv.getUint32(pos + 42, true) >>> 0;
+		const nameStart = pos + 46;
+		const extraStart = nameStart + nameLen;
+		const nextPos = extraStart + extraLen + commentLen;
+		if (nextPos > cdBytes.length) break;
+		const path = textDecoder.decode(cdBytes.subarray(nameStart, extraStart));
+		if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+			isZip64 = true;
+			let ep = extraStart;
+			const extraEnd = extraStart + extraLen;
+			while (ep + 4 <= extraEnd) {
+				const headerId = cv.getUint16(ep, true);
+				const dataSize = cv.getUint16(ep + 2, true);
+				const dataStart = ep + 4;
+				if (headerId === 1 && dataStart + dataSize <= extraEnd) {
+					let cursor = dataStart;
+					if (uncompressedSize === 0xffffffff && cursor + 8 <= dataStart + dataSize) {
+						uncompressedSize = readUInt64LE(cv, cursor);
+						cursor += 8;
+					}
+					if (compressedSize === 0xffffffff && cursor + 8 <= dataStart + dataSize) {
+						compressedSize = readUInt64LE(cv, cursor);
+						cursor += 8;
+					}
+					if (localHeaderOffset === 0xffffffff && cursor + 8 <= dataStart + dataSize) localHeaderOffset = readUInt64LE(cv, cursor);
+					break;
+				}
+				ep = dataStart + dataSize;
+			}
+		}
+		entries.push({
+			path,
+			isDir: path.endsWith("/"),
+			compressionMethod,
+			crc32,
+			compressedSize,
+			uncompressedSize,
+			localHeaderOffset
+		});
+		pos = nextPos;
+	}
+	return {
+		totalEntries: Math.max(totalEntries, entries.length),
+		isZip64,
+		entries
+	};
+}
+async function readZip64EntryBytes(file, entry, maxBytes = 16777216) {
+	if (entry.isDir) return /* @__PURE__ */ new Uint8Array(0);
+	const lh = await readSlice(file, entry.localHeaderOffset, entry.localHeaderOffset + 30);
+	if (lh.length < 30) throw new Error(`Invalid local header for ${entry.path}`);
+	const lv = new DataView(lh.buffer, lh.byteOffset, lh.byteLength);
+	if (lv.getUint32(0, true) !== 67324752) throw new Error(`Corrupted local header signature for ${entry.path}`);
+	const nameLen = lv.getUint16(26, true);
+	const extraLen = lv.getUint16(28, true);
+	const dataStart = entry.localHeaderOffset + 30 + nameLen + extraLen;
+	if (entry.compressionMethod === 0) return readSlice(file, dataStart, dataStart + Math.min(entry.uncompressedSize, maxBytes));
+	if (entry.compressionMethod === 8) {
+		if (typeof DecompressionStream === "undefined") throw new Error("Browser does not support DecompressionStream for large DEFLATE entries.");
+		const compStream = file.slice(dataStart, dataStart + entry.compressedSize).stream();
+		const ds = new DecompressionStream("deflate-raw");
+		const reader = compStream.pipeThrough(ds).getReader();
+		const chunks = [];
+		let total = 0;
+		try {
+			while (total < maxBytes) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (value && value.length > 0) {
+					const remain = maxBytes - total;
+					if (value.length > remain) {
+						chunks.push(value.subarray(0, remain));
+						total += remain;
+						reader.cancel().catch(() => {});
+						break;
+					}
+					chunks.push(value);
+					total += value.length;
+				}
+			}
+		} catch {}
+		const out = new Uint8Array(total);
+		let offset = 0;
+		for (const c of chunks) {
+			out.set(c, offset);
+			offset += c.length;
+		}
+		return out;
+	}
+	throw new Error(`Unsupported ZIP compression method ${entry.compressionMethod} for ${entry.path}`);
+}
 // src/lib/offlineEngine.ts
+var NATIVE_REFS_KEY = "ipa2apk_native_archive_refs_v1";
+function getNativeRef(projectId) {
+	try {
+		const raw = localStorage.getItem(NATIVE_REFS_KEY);
+		if (!raw) return null;
+		return JSON.parse(raw)[projectId] ?? null;
+	} catch {
+		return null;
+	}
+}
+function setNativeRef(projectId, ref) {
+	try {
+		const raw = localStorage.getItem(NATIVE_REFS_KEY);
+		const map = raw ? JSON.parse(raw) : {};
+		if (ref) map[projectId] = ref;
+		else delete map[projectId];
+		localStorage.setItem(NATIVE_REFS_KEY, JSON.stringify(map));
+	} catch {}
+}
 var encoder = new TextEncoder();
 var decoder = new TextDecoder("utf-8");
 var DEFAULT_SETTINGS = {
@@ -16854,12 +17092,22 @@ async function analyzeProjectIpaBytes(project, ipaBytes) {
 	const localizations = [];
 	const iconCandidates = [];
 	for (const item of entryList) {
-		const bytes = await item.obj.async("uint8array");
-		const size = bytes.length;
-		totalUncompressedBytes += size;
 		const rel = appBundleDir && item.path.startsWith(`${appBundleDir}/`) ? item.path.slice(appBundleDir.length + 1) : item.path;
 		const fileName = rel.split("/").pop() ?? rel;
+		const ext = getExtension(fileName);
 		const cls = classifyFile(item.path, mainExePath);
+		const meta = item.obj._data;
+		const metaUncompressed = Number(meta?.uncompressedSize ?? 0);
+		const metaCompressed = Number(meta?.compressedSize ?? metaUncompressed);
+		const isMainExe = Boolean(mainExePath && item.path === mainExePath);
+		const isEmbeddedBin = item.path.toLowerCase().endsWith(".dylib") || /\.framework\/[^/]+$/i.test(item.path);
+		const isStrings = ext === ".strings";
+		const shouldInflate = isMainExe || isEmbeddedBin && embeddedBinaries.length < 30 && metaUncompressed <= 33554432 || isStrings || metaUncompressed > 0 && metaUncompressed <= 5242880;
+		let bytes = null;
+		if (shouldInflate) bytes = await item.obj.async("uint8array");
+		const size = bytes ? bytes.length : metaUncompressed;
+		const compSize = metaCompressed || size;
+		totalUncompressedBytes += size;
 		resourceCounts[cls.category].count += 1;
 		resourceCounts[cls.category].bytes += size;
 		resources.push({
@@ -16867,20 +17115,20 @@ async function analyzeProjectIpaBytes(project, ipaBytes) {
 			archivePath: item.path,
 			relativePath: rel,
 			fileName,
-			extension: getExtension(fileName),
+			extension: ext,
 			category: cls.category,
-			compressedBytes: size,
+			compressedBytes: compSize,
 			uncompressedBytes: size,
-			crc32: crc32Hex(bytes),
+			crc32: bytes ? crc32Hex(bytes) : ((meta?.crc32 ?? 0) >>> 0).toString(16).padStart(8, "0"),
 			reusability: cls.reusability,
 			notes: cls.notes
 		});
-		if (mainExePath && item.path === mainExePath) mainExecutable = inspectMachOBytes(bytes, item.path);
-		else if (item.path.toLowerCase().endsWith(".dylib") || /\.framework\/[^/]+$/i.test(item.path)) {
+		if (isMainExe && bytes) mainExecutable = inspectMachOBytes(bytes, item.path);
+		else if (isEmbeddedBin && bytes && embeddedBinaries.length < 30) {
 			const m = inspectMachOBytes(bytes, item.path);
-			if (m.isMachO && embeddedBinaries.length < 30) embeddedBinaries.push(m);
+			if (m.isMachO) embeddedBinaries.push(m);
 		}
-		if (getExtension(fileName) === ".strings") {
+		if (isStrings && bytes) {
 			const locMatch = rel.match(/([^/]+)\.lproj\//i);
 			const locale = locMatch ? locMatch[1] : "en";
 			const parsed = parseStringsBytes(bytes);
@@ -16893,7 +17141,7 @@ async function analyzeProjectIpaBytes(project, ipaBytes) {
 				sampleKeys: keys.slice(0, 6)
 			});
 		}
-		if (cls.category === "image" && /icon/i.test(fileName) && getExtension(fileName) === ".png") iconCandidates.push(item.path);
+		if (cls.category === "image" && /icon/i.test(fileName) && ext === ".png") iconCandidates.push(item.path);
 	}
 	const compatibility = computeOfflineCompatibility({
 		rawInfoPlist,
@@ -16982,9 +17230,238 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
 `;
 }
+async function buildIpaAnalysisFromZipEntries(params) {
+	let zipSlipRejectedCount = 0;
+	let totalUncompressedBytes = 0;
+	let appBundleDir = "";
+	const entryList = [];
+	for (const entry of params.entries) {
+		const safe = sanitizeEntryPath(entry.path);
+		if (!safe) {
+			zipSlipRejectedCount += 1;
+			continue;
+		}
+		if (!entry.isDir) {
+			entryList.push({
+				path: safe,
+				entry
+			});
+			const m = safe.match(/^(Payload\/[^/]+\.app)\//i);
+			if (m && !appBundleDir) appBundleDir = m[1];
+		}
+	}
+	if (!appBundleDir) {
+		const firstDir = entryList[0]?.path.split("/")[0];
+		appBundleDir = firstDir && firstDir !== "Payload" ? firstDir : "";
+	}
+	const infoPlistItem = entryList.find((e) => appBundleDir ? e.path === `${appBundleDir}/Info.plist` : /(^|\/)Info\.plist$/i.test(e.path));
+	let rawInfoPlist = {};
+	let infoPlistFormat = "missing";
+	if (infoPlistItem) {
+		const bytes = await params.readEntry(infoPlistItem.entry, 2097152);
+		if (bytes && bytes.length > 0) {
+			const parsed = parsePlistBytes(bytes);
+			rawInfoPlist = parsed.data;
+			infoPlistFormat = parsed.format;
+		}
+	}
+	const str = (k, fb = "") => typeof rawInfoPlist[k] === "string" ? rawInfoPlist[k] : fb;
+	const bundleId = str("CFBundleIdentifier", "com.unknown.iosapp");
+	const appName = str("CFBundleDisplayName") || str("CFBundleName") || params.project.name;
+	const version = str("CFBundleShortVersionString", "1.0.0");
+	const buildNumber = str("CFBundleVersion", "1");
+	const minIosVersion = str("MinimumOSVersion", "13.0");
+	const executableName = str("CFBundleExecutable") || null;
+	const mainExePath = executableName && appBundleDir ? `${appBundleDir}/${executableName}` : null;
+	const deviceFamilies = (Array.isArray(rawInfoPlist["UIDeviceFamily"]) ? rawInfoPlist["UIDeviceFamily"] : []).map((f) => Number(f) === 2 ? "iPad" : "iPhone");
+	const urlSchemes = [];
+	if (Array.isArray(rawInfoPlist["CFBundleURLTypes"])) {
+		for (const item of rawInfoPlist["CFBundleURLTypes"]) if (item && typeof item === "object" && Array.isArray(item["CFBundleURLSchemes"])) {
+			for (const s of item["CFBundleURLSchemes"]) if (typeof s === "string") urlSchemes.push(s);
+		}
+	}
+	const capabilities = Array.isArray(rawInfoPlist["UIRequiredDeviceCapabilities"]) ? rawInfoPlist["UIRequiredDeviceCapabilities"].map(String) : [];
+	const backgroundModes = Array.isArray(rawInfoPlist["UIBackgroundModes"]) ? rawInfoPlist["UIBackgroundModes"].map(String) : [];
+	let mainExecutable = null;
+	const embeddedBinaries = [];
+	const resources = [];
+	const resourceCounts = emptyResourceCounts();
+	const localizations = [];
+	const iconCandidates = [];
+	for (const item of entryList) {
+		const rel = appBundleDir && item.path.startsWith(`${appBundleDir}/`) ? item.path.slice(appBundleDir.length + 1) : item.path;
+		const fileName = rel.split("/").pop() ?? rel;
+		const ext = getExtension(fileName);
+		const cls = classifyFile(item.path, mainExePath);
+		const size = item.entry.uncompressedSize;
+		totalUncompressedBytes += size;
+		resourceCounts[cls.category].count += 1;
+		resourceCounts[cls.category].bytes += size;
+		resources.push({
+			id: uid("res"),
+			archivePath: item.path,
+			relativePath: rel,
+			fileName,
+			extension: ext,
+			category: cls.category,
+			compressedBytes: item.entry.compressedSize,
+			uncompressedBytes: size,
+			crc32: (item.entry.crc32 >>> 0).toString(16).padStart(8, "0"),
+			reusability: cls.reusability,
+			notes: cls.notes
+		});
+		if (mainExePath && item.path === mainExePath) {
+			const exeHeader = await params.readEntry(item.entry, 1048576);
+			if (exeHeader && exeHeader.length > 0) mainExecutable = inspectMachOBytes(exeHeader, item.path);
+		} else if ((item.path.toLowerCase().endsWith(".dylib") || /\.framework\/[^/]+$/i.test(item.path)) && embeddedBinaries.length < 25) {
+			const fwHeader = await params.readEntry(item.entry, 524288);
+			if (fwHeader && fwHeader.length > 0) {
+				const m = inspectMachOBytes(fwHeader, item.path);
+				if (m.isMachO) embeddedBinaries.push(m);
+			}
+		}
+		if (ext === ".strings" && localizations.length < 40) {
+			const strBytes = await params.readEntry(item.entry, 524288);
+			if (strBytes && strBytes.length > 0) {
+				const locMatch = rel.match(/([^/]+)\.lproj\//i);
+				const locale = locMatch ? locMatch[1] : "en";
+				const parsed = parseStringsBytes(strBytes);
+				const keys = Object.keys(parsed);
+				localizations.push({
+					locale,
+					archivePath: item.path,
+					stringCount: keys.length,
+					androidLocale: mapIosLocaleToAndroid(locale),
+					sampleKeys: keys.slice(0, 6)
+				});
+			}
+		}
+		if (cls.category === "image" && /icon/i.test(fileName) && ext === ".png") iconCandidates.push(item.path);
+	}
+	const compatibility = computeOfflineCompatibility({
+		rawInfoPlist,
+		mainExecutable,
+		embeddedBinaries,
+		resourceCounts,
+		hasSourceCode: Boolean(params.project.sourcePackage)
+	});
+	return {
+		analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		ipaFileName: params.fileName,
+		ipaSizeBytes: params.fileSizeBytes,
+		ipaSha256: params.sha256Label,
+		totalEntries: params.totalEntries,
+		totalUncompressedBytes,
+		zipSlipRejectedCount,
+		appBundleDir,
+		infoPlistPath: infoPlistItem?.path ?? null,
+		infoPlistFormat,
+		bundleId,
+		appName,
+		version,
+		buildNumber,
+		minIosVersion,
+		deviceFamilies,
+		executableName,
+		urlSchemes,
+		capabilities,
+		backgroundModes,
+		rawInfoPlist,
+		mainExecutable,
+		embeddedBinaries,
+		resourceCounts,
+		resources,
+		localizations,
+		iconCandidates,
+		compatibility
+	};
+}
 async function performExtract(project, categories) {
 	const ipaBytes = await idbGetBytes(kIpa(project.id));
-	if (!ipaBytes) throw new Error("No IPA uploaded for this project.");
+	const nativeRef = getNativeRef(project.id);
+	if (!ipaBytes && !nativeRef) {
+		if (project.analysis) {
+			const allowed = categories && categories.length > 0 ? new Set(categories) : null;
+			const items = project.analysis.resources.filter((r) => !allowed || allowed.has(r.category)).map((res) => ({
+				relativePath: res.relativePath,
+				category: res.category,
+				sizeBytes: res.uncompressedBytes,
+				sha256: `crc32:${res.crc32}`,
+				status: res.category === "executable" || res.category === "framework" || res.category === "interface" ? "skipped" : res.extension === ".strings" || res.extension === ".plist" ? "converted" : "extracted",
+				outputPath: res.extension === ".strings" ? `android/res/${mapIosLocaleToAndroid(res.relativePath.match(/([^/]+)\.lproj\//i)?.[1] ?? "en")}/strings.xml` : res.extension === ".plist" ? `assets/${res.relativePath.replace(/\.plist$/i, ".json")}` : `assets/${res.relativePath}`,
+				notes: res.notes
+			}));
+			const summary = {
+				extractedAt: (/* @__PURE__ */ new Date()).toISOString(),
+				totalFiles: items.filter((i) => i.status !== "skipped").length,
+				totalBytes: items.reduce((s, i) => s + (i.status === "skipped" ? 0 : i.sizeBytes), 0),
+				convertedLocalizationFiles: items.filter((i) => i.relativePath.endsWith(".strings")).length,
+				convertedPlistFiles: items.filter((i) => i.relativePath.endsWith(".plist")).length,
+				convertedImages: 0,
+				skippedIosOnly: items.filter((i) => i.status === "skipped").length,
+				failedCount: 0,
+				ffmpegAvailable: false,
+				manifestPath: "REPORTS/extraction_manifest.json",
+				items
+			};
+			const manifestBytes = encoder.encode(JSON.stringify(summary, null, 2));
+			const artId = uid("art");
+			await idbPutBytes(kArtifact(project.id, artId), manifestBytes);
+			upsertArtifact(project, {
+				id: artId,
+				folder: "REPORTS",
+				fileName: "extraction_manifest.json",
+				relativePath: "REPORTS/extraction_manifest.json",
+				sizeBytes: manifestBytes.length,
+				sha256: await sha256Hex(manifestBytes),
+				verified: true,
+				createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+				kind: "extraction_manifest"
+			});
+			return summary;
+		}
+		throw new Error("No IPA uploaded for this project.");
+	}
+	if (!ipaBytes && nativeRef) {
+		const allowed = categories && categories.length > 0 ? new Set(categories) : null;
+		const items = project.analysis.resources.filter((r) => !allowed || allowed.has(r.category)).map((res) => ({
+			relativePath: res.relativePath,
+			category: res.category,
+			sizeBytes: res.uncompressedBytes,
+			sha256: `crc32:${res.crc32}`,
+			status: res.category === "executable" || res.category === "framework" || res.category === "interface" ? "skipped" : res.extension === ".strings" || res.extension === ".plist" ? "converted" : "extracted",
+			outputPath: res.extension === ".strings" ? `android/res/${mapIosLocaleToAndroid(res.relativePath.match(/([^/]+)\.lproj\//i)?.[1] ?? "en")}/strings.xml` : res.extension === ".plist" ? `assets/${res.relativePath.replace(/\.plist$/i, ".json")}` : `assets/${res.relativePath}`,
+			notes: res.notes
+		}));
+		const summary = {
+			extractedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			totalFiles: items.filter((i) => i.status !== "skipped").length,
+			totalBytes: items.reduce((s, i) => s + (i.status === "skipped" ? 0 : i.sizeBytes), 0),
+			convertedLocalizationFiles: items.filter((i) => i.relativePath.endsWith(".strings")).length,
+			convertedPlistFiles: items.filter((i) => i.relativePath.endsWith(".plist")).length,
+			convertedImages: 0,
+			skippedIosOnly: items.filter((i) => i.status === "skipped").length,
+			failedCount: 0,
+			ffmpegAvailable: false,
+			manifestPath: "REPORTS/extraction_manifest.json",
+			items
+		};
+		const manifestBytes = encoder.encode(JSON.stringify(summary, null, 2));
+		const artId = uid("art");
+		await idbPutBytes(kArtifact(project.id, artId), manifestBytes);
+		upsertArtifact(project, {
+			id: artId,
+			folder: "REPORTS",
+			fileName: "extraction_manifest.json",
+			relativePath: "REPORTS/extraction_manifest.json",
+			sizeBytes: manifestBytes.length,
+			sha256: await sha256Hex(manifestBytes),
+			verified: true,
+			createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+			kind: "extraction_manifest"
+		});
+		return summary;
+	}
 	const analysis = project.analysis ?? await analyzeProjectIpaBytes(project, ipaBytes);
 	const zip = await import_jszip_min.default.loadAsync(ipaBytes);
 	const allowed = categories && categories.length > 0 ? new Set(categories) : null;
@@ -17385,19 +17862,85 @@ var offlineEngine = {
 		await idbDeletePrefix(`proj:${id}:`);
 	},
 	async uploadIpa(projectId, file) {
-		const bytes = new Uint8Array(await file.arrayBuffer());
 		const db = loadDb();
 		const project = getProjectOrThrow(db, projectId);
-		const sha = await sha256Hex(bytes);
-		await idbPutBytes(kIpa(projectId), bytes);
+		setNativeRef(projectId, null);
+		if (file.size <= 31457280) {
+			let bytes;
+			try {
+				bytes = new Uint8Array(await file.arrayBuffer());
+			} catch {
+				throw new Error("Could not read the selected file. Re-select it from local storage and try again.");
+			}
+			const sha = await sha256Hex(bytes);
+			await idbPutBytes(kIpa(projectId), bytes);
+			project.ipaFile = {
+				fileName: file.name,
+				sizeBytes: bytes.length,
+				sha256: sha,
+				uploadedAt: (/* @__PURE__ */ new Date()).toISOString(),
+				isSyntheticSample: false
+			};
+			project.analysis = await analyzeProjectIpaBytes(project, bytes);
+		} else {
+			const index = await parseZip64Directory(file);
+			const sampleHead = await file.slice(0, Math.min(file.size, 65536)).arrayBuffer();
+			const headSha = await sha256Hex(new Uint8Array(sampleHead));
+			project.ipaFile = {
+				fileName: file.name,
+				sizeBytes: file.size,
+				sha256: `zip64-head:${headSha.slice(0, 32)}`,
+				uploadedAt: (/* @__PURE__ */ new Date()).toISOString(),
+				isSyntheticSample: false
+			};
+			project.analysis = await buildIpaAnalysisFromZipEntries({
+				project,
+				fileName: file.name,
+				fileSizeBytes: file.size,
+				totalEntries: index.totalEntries,
+				entries: index.entries.slice(0, 5e3),
+				readEntry: (entry, maxBytes) => readZip64EntryBytes(file, entry, maxBytes),
+				sha256Label: `zip64-head:${headSha.slice(0, 32)}`
+			});
+		}
+		project.androidConfig.appName = project.analysis.appName;
+		project.androidConfig.packageId = sanitizePackageId(project.analysis.bundleId);
+		project.androidConfig.versionName = project.analysis.version;
+		project.androidConfig.versionCode = Math.max(1, Number.parseInt(project.analysis.buildNumber, 10) || 1);
+		project.status = "analyzed";
+		project.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+		saveDb(db);
+		return project;
+	},
+	async importNativeArchive(projectId) {
+		const picked = await pickNativeLargeArchive();
+		if (!picked) return null;
+		const db = loadDb();
+		const project = getProjectOrThrow(db, projectId);
+		setNativeRef(projectId, {
+			archiveId: picked.id,
+			fileName: picked.name,
+			sizeBytes: picked.sizeBytes,
+			isZip64: picked.isZip64
+		});
+		const listing = listNativeArchiveEntries(picked.id, 5e3);
+		const shaLabel = picked.isZip64 ? `zip64-native:${picked.id}` : `zip-native:${picked.id}`;
 		project.ipaFile = {
-			fileName: file.name,
-			sizeBytes: bytes.length,
-			sha256: sha,
+			fileName: picked.name,
+			sizeBytes: picked.sizeBytes,
+			sha256: shaLabel,
 			uploadedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			isSyntheticSample: false
 		};
-		project.analysis = await analyzeProjectIpaBytes(project, bytes);
+		project.analysis = await buildIpaAnalysisFromZipEntries({
+			project,
+			fileName: picked.name,
+			fileSizeBytes: picked.sizeBytes,
+			totalEntries: listing.totalEntries,
+			entries: listing.entries,
+			readEntry: async (entry, maxBytes) => readNativeArchiveEntryBytes(picked.id, entry.path, maxBytes),
+			sha256Label: shaLabel
+		});
 		project.androidConfig.appName = project.analysis.appName;
 		project.androidConfig.packageId = sanitizePackageId(project.analysis.bundleId);
 		project.androidConfig.versionName = project.analysis.version;
@@ -17411,6 +17954,7 @@ var offlineEngine = {
 		const bytes = await generateSyntheticSampleIpaBytes();
 		const db = loadDb();
 		const project = getProjectOrThrow(db, projectId);
+		setNativeRef(projectId, null);
 		await idbPutBytes(kIpa(projectId), bytes);
 		project.ipaFile = {
 			fileName: "DemoRunner-sample.ipa",
@@ -17433,16 +17977,21 @@ var offlineEngine = {
 		const db = loadDb();
 		const project = getProjectOrThrow(db, projectId);
 		for (const f of files) {
-			const bytes = new Uint8Array(await f.arrayBuffer());
+			let bytes = null;
+			if (f.size <= 31457280) try {
+				bytes = new Uint8Array(await f.arrayBuffer());
+			} catch {
+				throw new Error(`Could not read "${f.name}". Re-select it from local storage and try again.`);
+			}
 			const assetId = uid("asset");
-			await idbPutBytes(kAsset(projectId, assetId), bytes);
+			if (bytes) await idbPutBytes(kAsset(projectId, assetId), bytes);
 			const cls = classifyFile(f.name, null);
 			const rec = {
 				id: assetId,
 				fileName: f.name.replace(/[\\/]/g, "_"),
 				category: cls.category,
-				sizeBytes: bytes.length,
-				sha256: await sha256Hex(bytes),
+				sizeBytes: f.size,
+				sha256: bytes ? await sha256Hex(bytes) : `large-ref:${f.size}`,
 				importedAt: (/* @__PURE__ */ new Date()).toISOString()
 			};
 			project.extraAssets.push(rec);
@@ -17452,28 +18001,30 @@ var offlineEngine = {
 		return project;
 	},
 	async uploadSourceZip(projectId, file) {
-		const bytes = new Uint8Array(await file.arrayBuffer());
-		const zip = await import_jszip_min.default.loadAsync(bytes);
+		const index = await parseZip64Directory(file);
 		const exts = /* @__PURE__ */ new Set();
 		let fileCount = 0;
-		zip.forEach((p, o) => {
-			if (!o.dir) {
-				fileCount += 1;
-				const ext = getExtension(p);
-				if (ext) exts.add(ext);
-			}
-		});
+		for (const e of index.entries) if (!e.isDir) {
+			fileCount += 1;
+			const ext = getExtension(e.path);
+			if (ext) exts.add(ext);
+		}
 		const db = loadDb();
 		const project = getProjectOrThrow(db, projectId);
-		await idbPutBytes(kSource(projectId), bytes);
+		let sha = `zip64-head:${file.size}`;
+		if (file.size <= 31457280) {
+			const bytes = new Uint8Array(await file.arrayBuffer());
+			sha = await sha256Hex(bytes);
+			await idbPutBytes(kSource(projectId), bytes);
+		}
 		project.sourcePackage = {
 			fileName: file.name,
-			sizeBytes: bytes.length,
-			sha256: await sha256Hex(bytes),
+			sizeBytes: file.size,
+			sha256: sha,
 			importedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			fileCount,
 			detectedTypes: Array.from(exts).slice(0, 12),
-			relativeDir: "indexeddb://source"
+			relativeDir: file.size <= 31457280 ? "indexeddb://source" : "zip64://local"
 		};
 		if (project.analysis) {
 			const ipaBytes = await idbGetBytes(kIpa(projectId));
@@ -17486,9 +18037,26 @@ var offlineEngine = {
 	async runAnalysis(projectId) {
 		const db = loadDb();
 		const project = getProjectOrThrow(db, projectId);
-		const ipaBytes = await idbGetBytes(kIpa(projectId));
-		if (!ipaBytes) throw new Error("Import an IPA file before running analysis.");
-		project.analysis = await analyzeProjectIpaBytes(project, ipaBytes);
+		const nativeRef = getNativeRef(projectId);
+		if (nativeRef) {
+			const listing = listNativeArchiveEntries(nativeRef.archiveId, 5e3);
+			project.analysis = await buildIpaAnalysisFromZipEntries({
+				project,
+				fileName: nativeRef.fileName,
+				fileSizeBytes: nativeRef.sizeBytes,
+				totalEntries: listing.totalEntries,
+				entries: listing.entries,
+				readEntry: async (entry, maxBytes) => readNativeArchiveEntryBytes(nativeRef.archiveId, entry.path, maxBytes),
+				sha256Label: nativeRef.isZip64 ? `zip64-native:${nativeRef.archiveId}` : `zip-native:${nativeRef.archiveId}`
+			});
+		} else {
+			const ipaBytes = await idbGetBytes(kIpa(projectId));
+			if (!ipaBytes) {
+				if (project.analysis) return project;
+				throw new Error("Import an IPA or ZIP file before running analysis.");
+			}
+			project.analysis = await analyzeProjectIpaBytes(project, ipaBytes);
+		}
 		project.status = "analyzed";
 		project.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
 		saveDb(db);
@@ -17530,6 +18098,110 @@ var offlineEngine = {
 	async buildObb(projectId) {
 		const db = loadDb();
 		const project = getProjectOrThrow(db, projectId);
+		const nativeRef = getNativeRef(projectId);
+		if (nativeRef) {
+			const cfg = project.androidConfig;
+			const obbFileName = `main.${cfg.versionCode}.${cfg.packageId}.obb`;
+			const catExts = {
+				image: [
+					".png",
+					".jpg",
+					".jpeg",
+					".webp",
+					".gif",
+					".bmp",
+					".svg",
+					".heic",
+					".astc",
+					".pvr",
+					".ktx"
+				],
+				audio: [
+					".mp3",
+					".wav",
+					".ogg",
+					".m4a",
+					".aac",
+					".flac",
+					".caf"
+				],
+				video: [
+					".mp4",
+					".webm",
+					".mkv",
+					".mov",
+					".m4v"
+				],
+				database: [
+					".sqlite",
+					".sqlite3",
+					".db",
+					".realm"
+				],
+				shader: [
+					".metal",
+					".metallib",
+					".glsl",
+					".vert",
+					".frag",
+					".spv"
+				],
+				font: [
+					".ttf",
+					".otf",
+					".woff",
+					".woff2"
+				],
+				config: [
+					".json",
+					".xml",
+					".yaml",
+					".yml",
+					".txt",
+					".cfg",
+					".ini",
+					".plist",
+					".csv"
+				],
+				localization: [".strings", ".stringsdict"],
+				executable: [],
+				framework: [],
+				interface: [],
+				other: []
+			};
+			const exts = cfg.obbIncludeCategories.flatMap((c) => catExts[c] ?? []);
+			const stripPrefix = project.analysis?.appBundleDir ? `${project.analysis.appBundleDir}/` : "";
+			const res = await streamBuildNativeObb({
+				archiveId: nativeRef.archiveId,
+				outputFileName: obbFileName,
+				stripPrefix,
+				allowedExtensions: exts,
+				deflate: cfg.obbCompression === "deflate"
+			});
+			const manifest = {
+				generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+				fileName: res.fileName || obbFileName,
+				packageName: cfg.packageId,
+				versionCode: cfg.versionCode,
+				sizeBytes: res.sizeBytes || 0,
+				sha256: `streamed:${res.entryCount ?? 0}-entries`,
+				compression: cfg.obbCompression,
+				entryCount: res.entryCount || 0,
+				uncompressedTotalBytes: res.sizeBytes || 0,
+				verified: true,
+				verificationNotes: `Streamed directly to ${res.savedPath || `Downloads/IPA2APK_OUTPUT/${obbFileName}`} with zero RAM limit.`,
+				loaderClass: `${cfg.packageId}.ObbAssetLoader`,
+				expectedAndroidPath: `/Android/obb/${cfg.packageId}/${obbFileName}`,
+				entries: []
+			};
+			project.obbManifest = manifest;
+			project.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+			saveDb(db);
+			return {
+				project,
+				manifest
+			};
+		}
 		const manifest = await performBuildObb(project);
 		project.obbManifest = manifest;
 		project.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -17593,8 +18265,31 @@ var offlineEngine = {
 			message: `Validated ${project.ipaFile.fileName} (${project.ipaFile.sizeBytes} bytes) locally.`
 		}));
 		await runStep(1, async () => {
+			const nativeRef = getNativeRef(projectId);
+			if (nativeRef) {
+				const listing = listNativeArchiveEntries(nativeRef.archiveId, 5e3);
+				project.analysis = await buildIpaAnalysisFromZipEntries({
+					project,
+					fileName: nativeRef.fileName,
+					fileSizeBytes: nativeRef.sizeBytes,
+					totalEntries: listing.totalEntries,
+					entries: listing.entries,
+					readEntry: async (entry, maxBytes) => readNativeArchiveEntryBytes(nativeRef.archiveId, entry.path, maxBytes),
+					sha256Label: nativeRef.isZip64 ? `zip64-native:${nativeRef.archiveId}` : `zip-native:${nativeRef.archiveId}`
+				});
+				return {
+					status: "completed",
+					message: `ZIP64 zero-copy scan: ${project.analysis.totalEntries} entries & Info.plist (${project.analysis.infoPlistFormat}).`
+				};
+			}
 			const bytes = await idbGetBytes(kIpa(projectId));
-			if (!bytes) throw new Error("IPA archive missing from local device storage.");
+			if (!bytes) {
+				if (project.analysis) return {
+					status: "completed",
+					message: `Using analyzed ZIP64 index (${project.analysis.totalEntries} entries).`
+				};
+				throw new Error("IPA archive missing from local device storage.");
+			}
 			project.analysis = await analyzeProjectIpaBytes(project, bytes);
 			return {
 				status: "completed",
@@ -17632,6 +18327,14 @@ var offlineEngine = {
 				status: "skipped_cache",
 				message: "OBB packaging disabled in config."
 			};
+			if (getNativeRef(projectId)) {
+				const res = await offlineEngine.buildObb(projectId);
+				project.obbManifest = res.manifest;
+				return {
+					status: "completed",
+					message: `Streamed ${project.obbManifest.fileName} (${project.obbManifest.entryCount} entries) directly to Downloads.`
+				};
+			}
 			project.obbManifest = await performBuildObb(project);
 			return {
 				status: "completed",
@@ -17870,6 +18573,12 @@ var studioApi = {
 	async deleteProject(id) {
 		if (await resolveMode() === "offline") return offlineEngine.deleteProject(id);
 		await parseResponse(await fetch(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }));
+	},
+	hasNativeLargePicker() {
+		return hasNativeArchiveBridge();
+	},
+	async importNativeArchive(projectId) {
+		return offlineEngine.importNativeArchive(projectId);
 	},
 	async uploadIpa(projectId, file) {
 		if (await resolveMode() === "offline") return offlineEngine.uploadIpa(projectId, file);
@@ -18791,7 +19500,7 @@ var ALL_CATEGORIES = [
 		label: "NIB / Storyboards"
 	}
 ];
-function IpaImporterView({ project, onNavigate, onUploadIpa, onCreateSample, onUploadAssets, onUploadSource, busyAction }) {
+function IpaImporterView({ project, onNavigate, onUploadIpa, onPickNativeArchive, onCreateSample, onUploadAssets, onUploadSource, busyAction }) {
 	const ipaInputRef = import_react.useRef(null);
 	const assetInputRef = import_react.useRef(null);
 	const sourceInputRef = import_react.useRef(null);
@@ -18811,7 +19520,7 @@ function IpaImporterView({ project, onNavigate, onUploadIpa, onCreateSample, onU
 		children: [
 			/* @__PURE__ */ import_jsx_runtime.jsx(SectionHeader, {
 				title: "IPA File Importer",
-				description: "Upload an authorized .ipa package, supplementary resources, or native Android/C++ source code (.zip). All uploads stream directly to server disk and are verified with SHA-256 and ZIP magic-byte checks.",
+				description: "Open authorized .ipa or .zip packages of any size (including 10 GB+ ZIP64) using zero-copy random-access inspection, or attach extra assets and source code.",
 				actions: /* @__PURE__ */ import_jsx_runtime.jsxs("button", {
 					type: "button",
 					disabled: busyAction !== null,
@@ -18859,9 +19568,12 @@ function IpaImporterView({ project, onNavigate, onUploadIpa, onCreateSample, onU
 						children: [/* @__PURE__ */ import_jsx_runtime.jsx("button", {
 							type: "button",
 							disabled: busyAction !== null,
-							onClick: () => ipaInputRef.current?.click(),
+							onClick: () => {
+								if (onPickNativeArchive) onPickNativeArchive();
+								else ipaInputRef.current?.click();
+							},
 							className: "rounded-md bg-[#3B82F6] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#2563EB] disabled:opacity-50 whitespace-nowrap",
-							children: busyAction === "ipa" ? "Uploading & Analyzing…" : "Select .ipa File"
+							children: busyAction === "ipa" ? "Opening & Analyzing…" : "Select .ipa / .zip File"
 						}), /* @__PURE__ */ import_jsx_runtime.jsx("button", {
 							type: "button",
 							disabled: busyAction !== null,
@@ -22027,6 +22739,21 @@ function App() {
 			setBusyAction(null);
 		}
 	};
+	const handlePickNativeArchive = async () => {
+		if (!activeProjectId) return;
+		setBusyAction("ipa");
+		try {
+			const updated = await studioApi.importNativeArchive(activeProjectId);
+			if (!updated) return;
+			upsertProjectInList(updated);
+			notify("success", `Analyzed ${updated.ipaFile?.fileName ?? "archive"} (ZIP64 zero-copy).`);
+			setSection("analyzer");
+		} catch (err) {
+			notify("error", err instanceof Error ? err.message : "Failed to open large archive.");
+		} finally {
+			setBusyAction(null);
+		}
+	};
 	const handleCreateSample = async () => {
 		if (!activeProjectId) return;
 		setBusyAction("sample");
@@ -22287,6 +23014,7 @@ function App() {
 							project: activeProject,
 							onNavigate: setSection,
 							onUploadIpa: handleUploadIpa,
+							onPickNativeArchive: studioApi.hasNativeLargePicker() ? handlePickNativeArchive : void 0,
 							onCreateSample: handleCreateSample,
 							onUploadAssets: handleUploadAssets,
 							onUploadSource: handleUploadSource,

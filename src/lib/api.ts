@@ -9,6 +9,7 @@ import type {
   ToolchainStatus,
 } from '../types/studio.ts';
 import { offlineEngine } from './offlineEngine.ts';
+import { hasNativeArchiveBridge } from './nativeArchive.ts';
 import { getAndroidDownloadsBridge, triggerLocalDownload } from './offlineStorage.ts';
 
 let modePromise: Promise<'server' | 'offline'> | null = null;
@@ -127,6 +128,14 @@ export const studioApi = {
   async deleteProject(id: string): Promise<void> {
     if ((await resolveMode()) === 'offline') return offlineEngine.deleteProject(id);
     await parseResponse(await fetch(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+  },
+
+  hasNativeLargePicker(): boolean {
+    return hasNativeArchiveBridge();
+  },
+
+  async importNativeArchive(projectId: string): Promise<PortingProject | null> {
+    return offlineEngine.importNativeArchive(projectId);
   },
 
   async uploadIpa(projectId: string, file: File): Promise<PortingProject> {

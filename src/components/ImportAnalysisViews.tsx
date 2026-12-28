@@ -41,6 +41,7 @@ export function IpaImporterView({
   project,
   onNavigate,
   onUploadIpa,
+  onPickNativeArchive,
   onCreateSample,
   onUploadAssets,
   onUploadSource,
@@ -49,6 +50,7 @@ export function IpaImporterView({
   project: PortingProject | null;
   onNavigate: (s: NavSection) => void;
   onUploadIpa: (file: File) => Promise<void>;
+  onPickNativeArchive?: () => Promise<void>;
   onCreateSample: () => Promise<void>;
   onUploadAssets: (files: File[]) => Promise<void>;
   onUploadSource: (file: File) => Promise<void>;
@@ -78,7 +80,7 @@ export function IpaImporterView({
     <div className="space-y-8">
       <SectionHeader
         title="IPA File Importer"
-        description="Upload an authorized .ipa package, supplementary resources, or native Android/C++ source code (.zip). All uploads stream directly to server disk and are verified with SHA-256 and ZIP magic-byte checks."
+        description="Open authorized .ipa or .zip packages of any size (including 10 GB+ ZIP64) using zero-copy random-access inspection, or attach extra assets and source code."
         actions={
           <button
             type="button"
@@ -133,10 +135,16 @@ export function IpaImporterView({
           <button
             type="button"
             disabled={busyAction !== null}
-            onClick={() => ipaInputRef.current?.click()}
+            onClick={() => {
+              if (onPickNativeArchive) {
+                void onPickNativeArchive();
+              } else {
+                ipaInputRef.current?.click();
+              }
+            }}
             className="rounded-md bg-[#3B82F6] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#2563EB] disabled:opacity-50 whitespace-nowrap"
           >
-            {busyAction === 'ipa' ? 'Uploading & Analyzing…' : 'Select .ipa File'}
+            {busyAction === 'ipa' ? 'Opening & Analyzing…' : 'Select .ipa / .zip File'}
           </button>
           <button
             type="button"

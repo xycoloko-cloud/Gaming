@@ -202,6 +202,22 @@ export default function App() {
     }
   };
 
+  const handlePickNativeArchive = async () => {
+    if (!activeProjectId) return;
+    setBusyAction('ipa');
+    try {
+      const updated = await studioApi.importNativeArchive(activeProjectId);
+      if (!updated) return;
+      upsertProjectInList(updated);
+      notify('success', `Analyzed ${updated.ipaFile?.fileName ?? 'archive'} (ZIP64 zero-copy).`);
+      setSection('analyzer');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to open large archive.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleCreateSample = async () => {
     if (!activeProjectId) return;
     setBusyAction('sample');
@@ -487,6 +503,9 @@ export default function App() {
                   project={activeProject}
                   onNavigate={setSection}
                   onUploadIpa={handleUploadIpa}
+                  onPickNativeArchive={
+                    studioApi.hasNativeLargePicker() ? handlePickNativeArchive : undefined
+                  }
                   onCreateSample={handleCreateSample}
                   onUploadAssets={handleUploadAssets}
                   onUploadSource={handleUploadSource}

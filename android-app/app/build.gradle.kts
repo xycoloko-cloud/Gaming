@@ -11,8 +11,8 @@ android {
         applicationId = "com.ipa2apk.studio"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0-offline"
+        versionCode = 4
+        versionName = "2.2.0-zip64"
     }
 
     buildTypes {
