@@ -1,12 +1,13 @@
 import { Smartphone, WifiOff, X } from 'lucide-react';
 import { useState } from 'react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall.ts';
+import { isEmbeddedOfflineApk } from '../lib/api.ts';
 
 export function PWAInstallButton() {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
-  if (isInstalled) return null;
+  if (isInstalled || isEmbeddedOfflineApk()) return null;
 
   const handleClick = () => {
     if (isInstallable) {
@@ -75,7 +76,7 @@ export function PWAInstallButton() {
 
 export function OfflineIndicator() {
   const isOnline = useOnlineStatus();
-  if (isOnline) return null;
+  if (isOnline || isEmbeddedOfflineApk()) return null;
 
   return (
     <div

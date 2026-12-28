@@ -23,6 +23,7 @@ export type {
   ProjectStatus,
   ResourceCategory,
   ResourceEntry,
+  StudioDatabase,
   StudioSettings,
   ToolchainItem,
   ToolchainStatus,

@@ -102,13 +102,14 @@ export function ReportsView({
                     {formatBytes(art.sizeBytes)} · {formatDateTime(art.createdAt)}
                   </div>
                 </button>
-                <a
-                  href={`/api/projects/${encodeURIComponent(project.id)}/artifacts/${encodeURIComponent(art.id)}/download`}
+                <button
+                  type="button"
+                  onClick={() => void studioApi.downloadArtifact(project.id, art.id, art.fileName)}
                   className="ml-3 rounded-md p-1.5 text-[#9AA5B8] hover:bg-[#222B3D] hover:text-white"
                   title={`Download ${art.fileName}`}
                 >
                   <Download className="h-4 w-4" />
-                </a>
+                </button>
               </div>
             ))}
           </div>
@@ -119,13 +120,14 @@ export function ReportsView({
                 {selectedArt?.fileName ?? 'Select a report to preview'}
               </span>
               {selectedArt ? (
-                <a
-                  href={`/api/projects/${encodeURIComponent(project.id)}/artifacts/${encodeURIComponent(selectedArt.id)}/download`}
+                <button
+                  type="button"
+                  onClick={() => void studioApi.downloadArtifact(project.id, selectedArt.id, selectedArt.fileName)}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-[#60A5FA] hover:underline"
                 >
                   <Download className="h-3.5 w-3.5" />
                   Download
-                </a>
+                </button>
               ) : null}
             </div>
             <pre className="max-h-[520px] overflow-auto p-4 font-mono text-xs text-[#C7D2E5] leading-relaxed whitespace-pre-wrap">
@@ -229,13 +231,14 @@ export function OutputManagerView({
                           {art.sha256.slice(0, 18)}…
                         </td>
                         <td className="px-5 py-3 text-right whitespace-nowrap">
-                          <a
-                            href={`/api/projects/${encodeURIComponent(project.id)}/artifacts/${encodeURIComponent(art.id)}/download`}
+                          <button
+                            type="button"
+                            onClick={() => void studioApi.downloadArtifact(project.id, art.id, art.fileName)}
                             className="inline-flex items-center gap-1.5 rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2563EB]"
                           >
                             <Download className="h-3.5 w-3.5" />
                             Download
-                          </a>
+                          </button>
                         </td>
                       </tr>
                     ))}
