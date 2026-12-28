@@ -74,16 +74,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isBinaryMime(mime: String): Boolean {
+        return mime.startsWith("image/") ||
+            mime.startsWith("font/") ||
+            mime == "application/wasm" ||
+            mime == "application/octet-stream"
+    }
+
+    private fun buildLocalResponse(
+        mime: String,
+        stream: java.io.InputStream,
+        status: Int = 200,
+        reason: String = "OK"
+    ): WebResourceResponse {
+        val encoding = if (isBinaryMime(mime)) null else "UTF-8"
+        val headers = mapOf(
+            "Access-Control-Allow-Origin" to "https://$localDomain",
+            "Cache-Control" to "no-cache"
+        )
+        return WebResourceResponse(mime, encoding, status, reason, headers, stream)
+    }
+
     private fun openBundledAsset(rawPath: String): WebResourceResponse? {
         val cleanPath = rawPath.trimStart('/').substringBefore('?').substringBefore('#')
         // Do not register a service worker inside the offline bundled APK.
         if (cleanPath == "sw.js" || cleanPath == "registerSW.js") {
-            return WebResourceResponse(
+            return buildLocalResponse(
                 "application/javascript",
-                "UTF-8",
-                200,
-                "OK",
-                emptyMap(),
                 ByteArrayInputStream("".toByteArray(Charsets.UTF_8))
             )
         }
@@ -92,13 +109,13 @@ class MainActivity : AppCompatActivity() {
         val assetPath = "www/$normalized"
         return try {
             val stream = assets.open(assetPath)
-            WebResourceResponse(guessMimeType(normalized), "UTF-8", stream)
+            buildLocalResponse(guessMimeType(normalized), stream)
         } catch (_: Exception) {
             // SPA fallback only for extension-less routes
             if (!normalized.substringAfterLast('/').contains('.')) {
                 try {
                     val stream = assets.open("www/index.html")
-                    WebResourceResponse("text/html", "UTF-8", stream)
+                    buildLocalResponse("text/html", stream)
                 } catch (_: Exception) {
                     null
                 }

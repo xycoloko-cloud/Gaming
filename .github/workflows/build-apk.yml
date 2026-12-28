@@ -23,17 +23,19 @@ jobs:
       - name: Install dependencies and build offline web bundle
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps --no-audit --no-fund
           else
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
           npm run build
           rm -rf android-app/app/src/main/assets/www
           mkdir -p android-app/app/src/main/assets/www
           cp -r dist/* android-app/app/src/main/assets/www/
+          rm -rf android-app/app/src/main/assets/www/assets/aistudio
           test -f android-app/app/src/main/assets/www/index.html
+          ls android-app/app/src/main/assets/www/assets/*.js >/dev/null
           echo "Bundled offline assets:"
-          ls -la android-app/app/src/main/assets/www/
+          ls -la android-app/app/src/main/assets/www/ android-app/app/src/main/assets/www/assets/
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
